@@ -476,15 +476,32 @@ async function sendEmailCode(email, code, purpose) {
   const html = isLogin
     ? `<p>رمز تسجيل الدخول إلى ميعاد:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>الرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.</p>`
     : `<p>رمز تأكيد بريدك الإلكتروني في ميعاد:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>الرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.</p>`;
+  const from = process.env.MAIL_FROM;
+  if (!from) throw new Error('MAIL_FROM must be set.');
+  if (/\r|\n/.test(from)) throw new Error('MAIL_FROM contains invalid header characters.');
+
+  const resendApiKey = process.env.RESEND_API_KEY;
+  if (resendApiKey) {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ from, to: [email], subject, text, html }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`Resend API request failed with status ${response.status}.`);
+    return;
+  }
+
   const host = process.env.SMTP_HOST;
   const port = Number(process.env.SMTP_PORT);
   const username = process.env.SMTP_USER;
   const password = process.env.SMTP_PASS;
-  const from = process.env.MAIL_FROM;
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !username || !password || !from) {
     throw new Error('SMTP settings are incomplete.');
   }
-  if (/\r|\n/.test(from)) throw new Error('MAIL_FROM contains invalid header characters.');
   const transporter = nodemailer.createTransport({
     host,
     port,

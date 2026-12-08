@@ -15,9 +15,9 @@ The service creates its tables at startup. Keep PostgreSQL data in a persistent 
 
 The current Railway deployment is available at `https://mead-production.up.railway.app/health`.
 
-Email verification and login OTP use Gmail SMTP. In the Google Account that sends the messages, enable 2-Step Verification and create an App Password. Set `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER` to the full Gmail address, `SMTP_PASS` to the App Password, and `MAIL_FROM` to a sender using that same address. Store the App Password only in Railway's private service variables or a local `.env`; never commit it or send it in chat. This does not require configuring an OAuth app or requesting Gmail API verification.
+Railway Trial, Free, and Hobby plans block outbound SMTP. For the Railway deployment, use Resend's HTTPS API: create a free Resend account, verify a sending domain, create an API key, then set `RESEND_API_KEY` and `MAIL_FROM` (for example, `MEAD <noreply@your-verified-domain.com>`) in Railway's private service variables. The Resend free plan currently includes up to 3,000 emails per month, with a 100-email daily limit. Never commit the API key or send it in chat.
 
-Railway SMTP connectivity and Gmail delivery must be tested after these variables are set; some SMTP connections may time out. Registration returns as soon as the account is saved and starts email delivery in the background, so the app can open the code-entry screen without waiting on the provider. Delivery failures are logged and clear the resend cooldown so the user can retry. SMTP requests have bounded waits. New accounts remain unverified until the six-digit code is confirmed; codes expire after 10 minutes and allow up to five attempts. Existing accounts retain their current sign-in status.
+For local development or a host that permits SMTP, Gmail SMTP can be used as a fallback by setting `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER`, `SMTP_PASS` (a Google App Password), and `MAIL_FROM` to a sender using that Gmail address. When `RESEND_API_KEY` is set, the API takes precedence over SMTP. Registration and login codes expire after 10 minutes and allow up to five attempts. Delivery failures are logged and the app can request another code.
 
 ## Deploy on Railway
 
