@@ -18,6 +18,8 @@ const tokenLifetime = '30d';
 const verificationLifetimeMs = 10 * 60 * 1000;
 const verificationResendDelayMs = 60 * 1000;
 const maxVerificationAttempts = 5;
+const loginOtpResendDelayMs = 60 * 1000;
+const maxLoginOtpAttempts = 5;
 const validRecurrences = new Set(['ONCE', 'DAILY', 'WEEKDAYS', 'WEEKENDS']);
 const validEventTypes = new Set(['DISMISSED', 'SNOOZED', 'CONFIRMED']);
 
@@ -91,6 +93,8 @@ app.get('/health', async (_request, response, next) => {
 app.use('/api', apiLimiter);
 app.post('/api/auth/login', authLimiter, login);
 app.post('/api/auth/register', authLimiter, register);
+app.post('/api/auth/verify-login', authLimiter, verifyLogin);
+app.post('/api/auth/resend-login-code', authLimiter, resendLoginCode);
 app.post('/api/auth/verify-email', authLimiter, verifyEmail);
 app.post('/api/auth/resend-verification', authLimiter, resendVerification);
 app.delete('/api/account', authenticate, deleteAccount);
@@ -201,7 +205,7 @@ async function login(request, response, next) {
       throw new ApiError(400, 'INVALID_CREDENTIALS', 'اكتب بريدك الإلكتروني وكلمة المرور.');
     }
     const result = await pool.query(
-      `SELECT id, name, password_hash, email_verified FROM users
+      `SELECT id, name, email, password_hash, email_verified FROM users
        WHERE ($1 <> '' AND LOWER(email) = $1)
           OR ($2 <> '' AND LOWER(username) = $2)
        LIMIT 1`,
@@ -211,10 +215,140 @@ async function login(request, response, next) {
     if (!user || !(await bcrypt.compare(password, user.password_hash))) {
       throw new ApiError(401, 'INVALID_CREDENTIALS', 'البريد الإلكتروني أو كلمة المرور غير صحيحة.');
     }
-    if (email && !user.email_verified) {
+    if (!user.email_verified) {
       throw new ApiError(403, 'EMAIL_NOT_VERIFIED', 'أكد بريدك الإلكتروني باستخدام الرمز المرسل إليك.');
     }
-    response.json(makeSession({ id: user.id, name: user.name }));
+    const loginEmail = normalizeEmail(user.email);
+    if (!loginEmail) {
+      throw new ApiError(403, 'LOGIN_OTP_EMAIL_REQUIRED', 'لا يمكن إرسال رمز الدخول لهذا الحساب. استخدم بريدًا إلكترونيًا مؤكدًا.');
+    }
+
+    const challengeId = randomUUID();
+    const code = createVerificationCode();
+    await inTransaction(async (client) => {
+      await client.query('DELETE FROM login_challenges WHERE expires_at <= NOW() OR consumed_at IS NOT NULL');
+      await client.query('DELETE FROM login_challenges WHERE user_id = $1', [user.id]);
+      await client.query(
+        `INSERT INTO login_challenges (id, user_id, code_hash, expires_at, sent_at)
+         VALUES ($1, $2, $3, NOW() + INTERVAL '10 minutes', NOW())`,
+        [challengeId, user.id, hashLoginCode(user.id, challengeId, code)],
+      );
+    });
+
+    try {
+      await sendEmailCode(loginEmail, code, 'login');
+    } catch (error) {
+      try {
+        await pool.query('DELETE FROM login_challenges WHERE id = $1', [challengeId]);
+      } catch (cleanupError) {
+        console.error('Failed to remove undelivered login OTP:', cleanupError);
+      }
+      console.error('Login OTP email delivery failed:', error.message);
+      throw new ApiError(503, 'LOGIN_OTP_DELIVERY_UNAVAILABLE', 'تعذر إرسال رمز تسجيل الدخول. حاول مرة أخرى بعد قليل.');
+    }
+
+    response.status(202).json({ loginOtpRequired: true, challengeId, email: loginEmail });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function verifyLogin(request, response, next) {
+  try {
+    const challengeId = typeof request.body?.challengeId === 'string' ? request.body.challengeId : '';
+    const code = request.body?.code;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId)
+      || typeof code !== 'string' || !/^\d{6}$/.test(code)) {
+      throw new ApiError(400, 'INVALID_LOGIN_CODE', 'اكتب رمز تسجيل الدخول المكوّن من 6 أرقام.');
+    }
+
+    const outcome = await inTransaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT c.id, c.user_id, c.code_hash, c.expires_at, c.attempts, c.consumed_at, u.name
+         FROM login_challenges c JOIN users u ON u.id = c.user_id
+         WHERE c.id = $1 FOR UPDATE OF c`,
+        [challengeId],
+      );
+      const challenge = rows[0];
+      if (!challenge || challenge.consumed_at || challenge.expires_at <= new Date() || challenge.attempts >= maxLoginOtpAttempts) {
+        return { error: 'EXPIRED' };
+      }
+      if (!safeEqualHex(challenge.code_hash, hashLoginCode(challenge.user_id, challenge.id, code))) {
+        const attempts = challenge.attempts + 1;
+        await client.query('UPDATE login_challenges SET attempts = $1 WHERE id = $2', [attempts, challenge.id]);
+        return { error: attempts >= maxLoginOtpAttempts ? 'EXPIRED' : 'INVALID' };
+      }
+      await client.query('UPDATE login_challenges SET consumed_at = NOW() WHERE id = $1', [challenge.id]);
+      return { user: { id: challenge.user_id, name: challenge.name } };
+    });
+
+    if (outcome.error === 'EXPIRED') {
+      throw new ApiError(400, 'LOGIN_CODE_EXPIRED', 'انتهت صلاحية الرمز أو تجاوزت عدد المحاولات. سجّل الدخول مجددًا لطلب رمز جديد.');
+    }
+    if (!outcome.user) {
+      throw new ApiError(400, 'INVALID_LOGIN_CODE', 'رمز تسجيل الدخول غير صحيح.');
+    }
+    response.json(makeSession(outcome.user));
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function resendLoginCode(request, response, next) {
+  try {
+    const challengeId = typeof request.body?.challengeId === 'string' ? request.body.challengeId : '';
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId)) {
+      throw new ApiError(400, 'INVALID_LOGIN_CHALLENGE', 'تعذر العثور على طلب تسجيل الدخول. ابدأ تسجيل الدخول مرة أخرى.');
+    }
+
+    const outcome = await inTransaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT c.id, c.user_id, c.expires_at, c.sent_at, c.attempts, c.consumed_at, u.email
+         FROM login_challenges c JOIN users u ON u.id = c.user_id
+         WHERE c.id = $1 FOR UPDATE OF c`,
+        [challengeId],
+      );
+      const challenge = rows[0];
+      if (!challenge || challenge.consumed_at || challenge.expires_at <= new Date() || challenge.attempts >= maxLoginOtpAttempts) {
+        return { error: 'EXPIRED' };
+      }
+      if (Date.now() - new Date(challenge.sent_at).getTime() < loginOtpResendDelayMs) {
+        return { error: 'TOO_SOON' };
+      }
+      const email = normalizeEmail(challenge.email);
+      if (!email) return { error: 'EMAIL_UNAVAILABLE' };
+      const code = createVerificationCode();
+      await client.query(
+        `UPDATE login_challenges
+         SET code_hash = $1, expires_at = NOW() + INTERVAL '10 minutes', sent_at = NOW()
+         WHERE id = $2`,
+        [hashLoginCode(challenge.user_id, challenge.id, code), challenge.id],
+      );
+      return { email, code };
+    });
+
+    if (outcome.error === 'TOO_SOON') {
+      throw new ApiError(429, 'LOGIN_OTP_RESEND_TOO_SOON', 'انتظر دقيقة قبل طلب رمز جديد.');
+    }
+    if (outcome.error === 'EMAIL_UNAVAILABLE') {
+      throw new ApiError(503, 'LOGIN_OTP_EMAIL_REQUIRED', 'تعذر إرسال الرمز لهذا الحساب.');
+    }
+    if (outcome.error === 'EXPIRED') {
+      throw new ApiError(400, 'LOGIN_CODE_EXPIRED', 'انتهت صلاحية طلب تسجيل الدخول. سجّل الدخول مجددًا لطلب رمز جديد.');
+    }
+
+    try {
+      await sendEmailCode(outcome.email, outcome.code, 'login');
+    } catch (error) {
+      try {
+        await pool.query('DELETE FROM login_challenges WHERE id = $1', [challengeId]);
+      } catch (cleanupError) {
+        console.error('Failed to remove undelivered login OTP:', cleanupError);
+      }
+      console.error('Login OTP email delivery failed:', error.message);
+      throw new ApiError(503, 'LOGIN_OTP_DELIVERY_UNAVAILABLE', 'تعذر إرسال رمز تسجيل الدخول. ابدأ تسجيل الدخول مجددًا.');
+    }
+    response.json({ message: 'أرسلنا رمز تسجيل دخول جديدًا إلى بريدك الإلكتروني.' });
   } catch (error) {
     next(error);
   }
@@ -319,6 +453,10 @@ function hashVerificationCode(email, code) {
   return createHmac('sha256', jwtSecret).update(`${email}:${code}`).digest('hex');
 }
 
+function hashLoginCode(userId, challengeId, code) {
+  return createHmac('sha256', jwtSecret).update(`${userId}:${challengeId}:${code}`).digest('hex');
+}
+
 function safeEqualHex(expected, actual) {
   const expectedBuffer = Buffer.from(expected, 'hex');
   const actualBuffer = Buffer.from(actual, 'hex');
@@ -326,17 +464,18 @@ function safeEqualHex(expected, actual) {
 }
 
 async function sendVerificationEmail(email, code) {
-  const gmailApiConfig = {
-    clientId: process.env.GMAIL_CLIENT_ID,
-    clientSecret: process.env.GMAIL_CLIENT_SECRET,
-    refreshToken: process.env.GMAIL_REFRESH_TOKEN,
-    user: process.env.GMAIL_USER,
-  };
-  if ([gmailApiConfig.clientId, gmailApiConfig.clientSecret, gmailApiConfig.refreshToken].some(Boolean)) {
-    await sendGmailApiVerificationEmail(email, code, gmailApiConfig);
-    return;
-  }
+  await sendEmailCode(email, code, 'verification');
+}
 
+async function sendEmailCode(email, code, purpose) {
+  const isLogin = purpose === 'login';
+  const subject = isLogin ? 'رمز تسجيل الدخول إلى ميعاد' : 'رمز تأكيد بريدك في ميعاد';
+  const text = isLogin
+    ? `رمز تسجيل الدخول إلى ميعاد هو: ${code}\nالرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.`
+    : `رمز تأكيد بريدك الإلكتروني هو: ${code}\nالرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.`;
+  const html = isLogin
+    ? `<p>رمز تسجيل الدخول إلى ميعاد:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>الرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.</p>`
+    : `<p>رمز تأكيد بريدك الإلكتروني في ميعاد:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>الرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.</p>`;
   const host = process.env.SMTP_HOST;
   const port = Number(process.env.SMTP_PORT);
   const username = process.env.SMTP_USER;
@@ -345,6 +484,7 @@ async function sendVerificationEmail(email, code) {
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !username || !password || !from) {
     throw new Error('SMTP settings are incomplete.');
   }
+  if (/\r|\n/.test(from)) throw new Error('MAIL_FROM contains invalid header characters.');
   const transporter = nodemailer.createTransport({
     host,
     port,
@@ -357,79 +497,10 @@ async function sendVerificationEmail(email, code) {
   await transporter.sendMail({
     from,
     to: email,
-    subject: 'رمز تأكيد بريدك في ميعاد',
-    text: `رمز تأكيد بريدك الإلكتروني هو: ${code}\nالرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.`,
-    html: `<p>رمز تأكيد بريدك الإلكتروني في ميعاد:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>الرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.</p>`,
+    subject,
+    text,
+    html,
   });
-}
-
-async function sendGmailApiVerificationEmail(email, code, config) {
-  const { clientId, clientSecret, refreshToken, user } = config;
-  if (!clientId || !clientSecret || !refreshToken || !user) {
-    throw new Error('Gmail API settings are incomplete.');
-  }
-  const from = process.env.MAIL_FROM || user;
-  if (/\r|\n/.test(from)) throw new Error('MAIL_FROM contains invalid header characters.');
-
-  const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: refreshToken,
-      grant_type: 'refresh_token',
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!tokenResponse.ok) {
-    throw new Error(`Gmail OAuth token request failed (${tokenResponse.status}).`);
-  }
-  const token = await tokenResponse.json();
-  if (typeof token.access_token !== 'string' || !token.access_token) {
-    throw new Error('Gmail OAuth token response did not contain an access token.');
-  }
-
-  const text = `رمز تأكيد بريدك الإلكتروني هو: ${code}\nالرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.`;
-  const html = `<p>رمز تأكيد بريدك الإلكتروني في ميعاد:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>الرمز صالح لمدة 10 دقائق. إذا لم تطلبه فتجاهل هذه الرسالة.</p>`;
-  const boundary = 'mead-verification';
-  const rawMessage = [
-    `From: ${from}`,
-    `To: ${email}`,
-    `Subject: =?UTF-8?B?${Buffer.from('رمز تأكيد بريدك في ميعاد').toString('base64')}?=`,
-    'MIME-Version: 1.0',
-    `Content-Type: multipart/alternative; boundary="${boundary}"`,
-    '',
-    `--${boundary}`,
-    'Content-Type: text/plain; charset=UTF-8',
-    'Content-Transfer-Encoding: base64',
-    '',
-    wrapBase64(Buffer.from(text, 'utf8').toString('base64')),
-    `--${boundary}`,
-    'Content-Type: text/html; charset=UTF-8',
-    'Content-Transfer-Encoding: base64',
-    '',
-    wrapBase64(Buffer.from(html, 'utf8').toString('base64')),
-    `--${boundary}--`,
-    '',
-  ].join('\r\n');
-
-  const sendResponse = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token.access_token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ raw: Buffer.from(rawMessage, 'utf8').toString('base64url') }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!sendResponse.ok) {
-    throw new Error(`Gmail API email request failed (${sendResponse.status}).`);
-  }
-}
-
-function wrapBase64(value) {
-  return value.match(/.{1,76}/g)?.join('\r\n') ?? '';
 }
 
 async function listAlarms(request, response, next) {

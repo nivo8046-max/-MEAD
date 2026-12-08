@@ -30,6 +30,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_unique
   ON users (LOWER(email))
   WHERE email IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS login_challenges (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  sent_at TIMESTAMPTZ NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  consumed_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS login_challenges_expires_idx ON login_challenges (expires_at);
+
 CREATE TABLE IF NOT EXISTS friendships (
   user_low UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   user_high UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

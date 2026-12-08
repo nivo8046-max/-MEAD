@@ -15,9 +15,9 @@ The service creates its tables at startup. Keep PostgreSQL data in a persistent 
 
 The current Railway deployment is available at `https://mead-production.up.railway.app/health`.
 
-For Gmail on Railway, prefer the Gmail API because SMTP connections may time out. Enable the Gmail API in Google Cloud, configure OAuth for the sender mailbox with the `https://www.googleapis.com/auth/gmail.send` scope, and obtain an offline refresh token. Set `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, and `GMAIL_USER` as Railway service variables; set `MAIL_FROM` to that mailbox or an authorized Gmail alias. Never put OAuth credentials in the app or repository, and do not send them in chat. Google OAuth consent in testing mode may issue refresh tokens that expire after seven days; configure the consent screen appropriately for ongoing use.
+Email verification and login OTP use Gmail SMTP. In the Google Account that sends the messages, enable 2-Step Verification and create an App Password. Set `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER` to the full Gmail address, `SMTP_PASS` to the App Password, and `MAIL_FROM` to a sender using that same address. Store the App Password only in Railway's private service variables or a local `.env`; never commit it or send it in chat. This does not require configuring an OAuth app or requesting Gmail API verification.
 
-SMTP remains a fallback when the Gmail API variables are not configured. If using it, set `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER` to the full Gmail address, `SMTP_PASS` to a Google App Password, and `MAIL_FROM` to a sender using that same address. Registration returns as soon as the account is saved and starts email delivery in the background, so the app can open the code-entry screen without waiting on the provider. Delivery failures are logged and clear the resend cooldown so the user can retry. SMTP and Gmail API requests have bounded waits. New accounts remain unverified until the six-digit code is confirmed; codes expire after 10 minutes and allow up to five attempts. Existing accounts retain their current sign-in status.
+Railway SMTP connectivity and Gmail delivery must be tested after these variables are set; some SMTP connections may time out. Registration returns as soon as the account is saved and starts email delivery in the background, so the app can open the code-entry screen without waiting on the provider. Delivery failures are logged and clear the resend cooldown so the user can retry. SMTP requests have bounded waits. New accounts remain unverified until the six-digit code is confirmed; codes expire after 10 minutes and allow up to five attempts. Existing accounts retain their current sign-in status.
 
 ## Deploy on Railway
 
@@ -32,7 +32,8 @@ Railway may charge for running services. Review its current plan and estimated c
 
 ## API
 
-- `POST /api/auth/register`, `POST /api/auth/login` use email and password; registration also requires a display name.
+- `POST /api/auth/register` creates an account and sends a verification code. `POST /api/auth/login` checks the password and sends a one-time login code.
+- `POST /api/auth/verify-login` completes sign-in with the six-digit code; `POST /api/auth/resend-login-code` resends it after a one-minute cooldown.
 - `POST /api/auth/verify-email` confirms a six-digit code; `POST /api/auth/resend-verification` sends a replacement code after a one-minute cooldown.
 - Registration requires acceptance of privacy policy version `2026-11-26`; `DELETE /api/account` removes the account and related PostgreSQL rows by cascading through friendships, communities, alarms, and events.
 - `GET /api/alarms`, `POST /api/alarms`
