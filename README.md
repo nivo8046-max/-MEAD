@@ -13,7 +13,7 @@ Requirements: Node.js 22.13+ and PostgreSQL 14+.
 
 The service creates its tables at startup. Keep PostgreSQL data in a persistent database; the service's filesystem is not used for application data.
 
-The current Railway test deployment is available at `https://mead-api-production.up.railway.app/health`.
+The current Railway deployment is available at `https://mead-production.up.railway.app/health`.
 
 For Gmail on Railway, prefer the Gmail API because SMTP connections may time out. Enable the Gmail API in Google Cloud, configure OAuth for the sender mailbox with the `https://www.googleapis.com/auth/gmail.send` scope, and obtain an offline refresh token. Set `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, and `GMAIL_USER` as Railway service variables; set `MAIL_FROM` to that mailbox or an authorized Gmail alias. Never put OAuth credentials in the app or repository, and do not send them in chat. Google OAuth consent in testing mode may issue refresh tokens that expire after seven days; configure the consent screen appropriately for ongoing use.
 
